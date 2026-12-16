@@ -61,6 +61,12 @@ func WithHTTPClient(client *http.Client) Option {
 	return func(c *Client) { c.httpClient = client }
 }
 
+// WithDiagnostics enables endpoint diagnostics on the supplied writer.
+// Diagnostics never include credential response bodies.
+func WithDiagnostics(w io.Writer) Option {
+	return func(c *Client) { c.diagnostics = w }
+}
+
 // WithInsecureTLS controls TLS certificate verification. It defaults to true
 // for compatibility with the previous Vault client.
 func WithInsecureTLS(insecure bool) Option {
@@ -75,6 +81,7 @@ type Client struct {
 	hostsPath   string
 	insecureTLS bool
 	httpClient  *http.Client
+	diagnostics io.Writer
 	endpoints   []Endpoint
 	mu          sync.Mutex
 	clients     map[Endpoint]*http.Client
@@ -106,6 +113,11 @@ func (c *Client) AddResolve(host, ip string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, endpoint := range c.endpoints {
+		if strings.EqualFold(endpoint.Host, host) && endpoint.IP == ip {
+			return
+		}
+	}
 	c.endpoints = append(c.endpoints, Endpoint{Host: host, IP: ip})
 }
 
@@ -141,17 +153,31 @@ func (c *Client) Get(host, user string) (map[string]string, error) {
 	var failures []string
 
 	for _, endpoint := range endpoints {
+		label := fmt.Sprintf("%s (%s)", endpoint.Host, net.JoinHostPort(endpoint.IP, DefaultPort))
+		c.logf("trying Vault endpoint %s", label)
 		data, retry, err := c.get(endpoint, path)
 		if err == nil {
+			c.logf("Vault endpoint succeeded: %s", label)
 			return data, nil
 		}
-		failures = append(failures, fmt.Sprintf("%s: %v", endpoint.Host, err))
+		failure := fmt.Sprintf("%s: %v", label, err)
+		failures = append(failures, failure)
+		c.logf("Vault endpoint failed: %s", failure)
 		if !retry {
-			return nil, err
+			return nil, fmt.Errorf("Vault request stopped: %s", strings.Join(failures, "; "))
 		}
 	}
 
 	return nil, fmt.Errorf("all Vault endpoints failed: %s", strings.Join(failures, "; "))
+}
+
+func (c *Client) logf(format string, args ...interface{}) {
+	if c.diagnostics == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fmt.Fprintf(c.diagnostics, format+"\n", args...)
 }
 
 func (c *Client) get(endpoint Endpoint, path string) (map[string]string, bool, error) {
@@ -171,20 +197,29 @@ func (c *Client) get(endpoint Endpoint, path string) (map[string]string, bool, e
 	}
 	defer resp.Body.Close()
 
-	body, err := ioutil.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// An explicit authentication or authorization denial is terminal.
+	// Other unsuccessful responses may be specific to a failed replica.
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, false, httpError(resp.StatusCode)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, true, httpError(resp.StatusCode)
+	}
+
+	const maxResponseBytes = 4 << 20
+	body, err := ioutil.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, true, fmt.Errorf("read response: %w", err)
 	}
-	if resp.StatusCode >= http.StatusInternalServerError {
-		return nil, true, httpError(resp.StatusCode, body)
+	if len(body) > maxResponseBytes {
+		return nil, true, fmt.Errorf("Vault response exceeds size limit")
 	}
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, false, httpError(resp.StatusCode, body)
-	}
-
 	data, err := parseVaultData(body)
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
+	}
+	if len(data) == 0 {
+		return nil, true, fmt.Errorf("Vault response contains no credential data")
 	}
 	return data, false, nil
 }
@@ -204,7 +239,8 @@ func (c *Client) clientFor(endpoint Endpoint) *http.Client {
 	target := net.JoinHostPort(endpoint.IP, DefaultPort)
 	origin := net.JoinHostPort(endpoint.Host, DefaultPort)
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		// Discovered endpoints must be dialed directly, not through an environment proxy.
+		Proxy: nil,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if address == origin {
 				address = target
@@ -218,7 +254,15 @@ func (c *Client) clientFor(endpoint Endpoint) *http.Client {
 		},
 		TLSHandshakeTimeout: c.timeout,
 	}
-	client := &http.Client{Transport: transport, Timeout: c.timeout}
+	// A redirect must not silently escape the configured endpoint list.
+	// Return the response to Get so it can try the next configured endpoint.
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   c.timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	c.clients[endpoint] = client
 	return client
 }
@@ -236,16 +280,16 @@ func (c *Client) loadHosts() {
 	}
 	for _, line := range strings.Split(string(content), "\n") {
 		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-		if line == "" || !strings.Contains(line, "vault") {
+		if line == "" {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) < 2 || net.ParseIP(fields[0]) == nil {
 			continue
 		}
 		for _, host := range fields[1:] {
-			if strings.Contains(host, "vault") {
-				c.endpoints = append(c.endpoints, Endpoint{Host: host, IP: fields[0]})
+			if strings.Contains(strings.ToLower(host), "vault") {
+				c.AddResolve(host, net.ParseIP(fields[0]).String())
 			}
 		}
 	}
@@ -295,10 +339,7 @@ func parseVaultData(body []byte) (map[string]string, error) {
 	return result, nil
 }
 
-func httpError(status int, body []byte) error {
-	message := strings.TrimSpace(string(body))
-	if message == "" {
-		return fmt.Errorf("Vault returned HTTP %d", status)
-	}
-	return fmt.Errorf("Vault returned HTTP %d: %s", status, message)
+func httpError(status int) error {
+	// Never include an arbitrary response body in diagnostics.
+	return fmt.Errorf("Vault returned HTTP %d (%s)", status, http.StatusText(status))
 }
