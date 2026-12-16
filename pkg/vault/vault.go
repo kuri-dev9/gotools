@@ -242,7 +242,7 @@ func (c *Client) clientFor(endpoint Endpoint) *http.Client {
 		// Discovered endpoints must be dialed directly, not through an environment proxy.
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if address == origin {
+			if strings.EqualFold(address, origin) {
 				address = target
 			}
 			return dialer.DialContext(ctx, network, address)
