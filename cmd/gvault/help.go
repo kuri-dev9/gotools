@@ -28,6 +28,7 @@ Options:
       --kv <path>          KV mount path (default: tpanikv)
       --timeout <seconds>  Request timeout (default: 5)
       --resolve <host:ip>  Add a Vault endpoint (repeatable)
+      --verbose            Print endpoint attempts and failures to stderr
   -h, --help               Show help
 
 Examples:
