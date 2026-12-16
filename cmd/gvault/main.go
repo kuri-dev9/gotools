@@ -92,6 +92,7 @@ func runGet(args []string) error {
 	kvPath := flags.String("kv", vault.DefaultKVPath, "KV mount path")
 	timeout := flags.Int("timeout", int(vault.DefaultTimeout/time.Second), "timeout seconds")
 	resolves := flags.StringArray("resolve", nil, "Vault endpoint in host:ip form")
+	verbose := flags.Bool("verbose", false, "print Vault endpoint diagnostics to stderr")
 	help := flags.BoolP("help", "h", false, "show help")
 	flags.Usage = func() { cli.PrintCustomHelp(getHelpText) }
 
@@ -109,11 +110,15 @@ func runGet(args []string) error {
 		return fmt.Errorf("--timeout must be greater than zero")
 	}
 
-	client := vault.New(
+	options := []vault.Option{
 		vault.WithNamespace(*namespace),
 		vault.WithKVPath(*kvPath),
-		vault.WithTimeout(time.Duration(*timeout)*time.Second),
-	)
+		vault.WithTimeout(time.Duration(*timeout) * time.Second),
+	}
+	if *verbose {
+		options = append(options, vault.WithDiagnostics(os.Stderr))
+	}
+	client := vault.New(options...)
 	for _, value := range *resolves {
 		parts := strings.SplitN(value, ":", 2)
 		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
